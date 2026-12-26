@@ -152,6 +152,19 @@ class ScannerTests(unittest.TestCase):
             self.engine.run(scanner.ScanSettings("10.0.0.0/24", scan_type, "1-1024", lookup_cves=False, **settings))
         return run_nmap
 
+    def test_this_computer_is_listed_once(self):
+        """On Windows this computer also answers its own question"""
+        route = mock.Mock(**{"route.route.return_value": ("Wi-Fi", "10.0.0.5", "0.0.0.0")})
+        cards = [{"name": "Wi-Fi", "ip": "10.0.0.5", "mac": "00:11:22:33:44:55", "network": "10.0.0.0/29"}]
+        answers = [(mock.Mock(sent_time=0), mock.Mock(psrc=ip, hwsrc="00:11:22:33:44:55", time=0.01))
+                   for ip in ("10.0.0.5", "10.0.0.1")]
+        with mock.patch.object(scanner, "conf", route), mock.patch.object(scanner, "get_gateway", return_value=""), \
+             mock.patch.object(scanner, "list_networks", return_value=cards), \
+             mock.patch.object(self.engine, "get_vendor", return_value="Test"), \
+             mock.patch.object(self.engine, "send_arp", return_value=answers):
+            self.engine.discover(scanner.ScanSettings("10.0.0.0/29"))
+        self.assertEqual([device["ip"] for device in self.engine.devices], ["10.0.0.5", "10.0.0.1"])
+
     def test_vulnerability_scan_finds_open_ports(self):
         self.scan("Vulnerability Scan", {23: "telnet", 22: "ssh"})
         self.assertEqual([finding["port"] for finding in self.engine.findings], [23])

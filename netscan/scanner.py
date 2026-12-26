@@ -143,6 +143,8 @@ class NetworkScanner:
             if not batch:
                 break
             for request, answer in self.send_arp(batch, interface, ARP_DELAY[settings.speed]):
+                if answer.psrc == own_ip:  # On Windows this computer answers itself
+                    continue
                 self.add_device({
                     "ip": answer.psrc, "mac": answer.hwsrc.lower(), "is_gateway": answer.psrc == router,
                     "vendor": self.get_vendor(answer.hwsrc),

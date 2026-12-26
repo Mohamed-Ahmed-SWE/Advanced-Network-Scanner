@@ -59,7 +59,7 @@ def get_provider():
     if model:
         return "Ollama", model
     if os.getenv("GEMINI_API_KEY"):
-        return "Gemini", os.getenv("GEMINI_MODEL") or "gemini-flash-latest"
+        return "Gemini", os.getenv("GEMINI_MODEL") or "gemini-flash-lite-latest"
     return None, None
 
 
@@ -90,7 +90,8 @@ def ask(question, scan_text, history=()):
         return "".join(part.get("text", "") for part in reply["candidates"][0]["content"]["parts"]).strip()
     except urllib.error.HTTPError as error:
         reasons = {400: "the key or the request is not valid", 403: "the key is not allowed",
-                   404: f"the model {model} was not found", 429: "the free limit is used up, try later"}
+                   404: f"the model {model} was not found", 429: "the free limit is used up, try later",
+                   503: "the model is busy, try again in a minute"}
         raise AssistantError(f"{provider} refused: {reasons.get(error.code, f'error {error.code}')}.")
     except (OSError, ValueError, KeyError, IndexError):
         raise AssistantError(f"{provider} did not answer. Try again.")
