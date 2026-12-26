@@ -23,21 +23,23 @@ actions and for complying with all applicable local, state, and federal laws.
 """
 
 import os
+import re
+import textwrap
 import threading
 import socket
 import ipaddress
 import time
 import json
+from itertools import islice
 import subprocess
 import platform
 from datetime import datetime
 from tkinter import ttk, messagebox, filedialog
 import customtkinter as ctk
 import google.generativeai as genai
-from scapy.all import ARP, Ether, srp, ICMP, IP, sr1
+from scapy.all import ARP, Ether, srp, ICMP, IP, sr1, conf
 import nmap
 from dotenv import load_dotenv
-import requests
 
 # Load environment variables
 load_dotenv()
@@ -54,12 +56,63 @@ if GENAI_API_KEY:
 # GUI Settings
 ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")
+ctk.ThemeManager.theme["CTkFont"]["size"] = 15  # Bigger text everywhere
+
+# Scan speed slider (1 = Very Slow ... 5 = Very Fast)
+NMAP_SPEED = {
+    1: ["-T2"],
+    2: ["-T3", "--max-rate", "100"],
+    3: ["-T3"],
+    4: ["-T4"],
+    5: ["-T5"],
+}
+ARP_DELAY = {1: 0.2, 2: 0.1, 3: 0.05, 4: 0.02, 5: 0.005}
+
+COMMON_PORTS = "21,22,23,25,53,80,110,135,139,143,443,445,993,995,1433,1723,3306,3389,5432,5900"
+
+
+class ScanError(Exception):
+    """A problem the user can fix. The message is shown on the screen."""
+
+
+def validate_ports(text):
+    """Return a clean port list such as "22,80,1000-2000", or raise ValueError"""
+    parts = [part.strip() for part in text.split(",") if part.strip()]
+    if not parts:
+        raise ValueError("No ports given")
+    for part in parts:
+        if not re.fullmatch(r"[0-9]{1,5}(-[0-9]{1,5})?", part):
+            raise ValueError(f"'{part}' is not a port")
+        numbers = [int(number) for number in part.split("-")]
+        if numbers[0] < 1 or numbers[-1] > 65535 or numbers[0] > numbers[-1]:
+            raise ValueError(f"'{part}' is not between 1 and 65535")
+    return ",".join(parts)
+
+
+def get_local_ip():
+    """Get the IP address this computer uses on its network"""
+    try:
+        # Connecting a UDP socket sends nothing, it only picks the right network card
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("192.0.2.1", 80))
+            return sock.getsockname()[0]
+    except OSError:
+        return socket.gethostbyname(socket.gethostname())
+
+
+def get_local_network():
+    """Get the local network range, for example 192.168.1.0/24"""
+    return str(ipaddress.ip_network(f"{get_local_ip()}/24", strict=False))
 
 class NetworkScannerApp(ctk.CTk):
     def __init__(self):
         super().__init__()
         self.title("AI Network Scanner Pro")
-        self.geometry("1200x800")
+        # Wide enough for every table column, but never bigger than the screen
+        screen_width, screen_height = self.get_screen_size()
+        width = min(1380, screen_width - 20)
+        height = min(920, screen_height - 90)
+        self.geometry(f"{width}x{height}")
         self.resizable(True, True)
         
         # Configure grid layout
@@ -67,10 +120,15 @@ class NetworkScannerApp(ctk.CTk):
         self.grid_rowconfigure(0, weight=1)
         
         # Create main container with sidebar
+        self.setup_table_style()
         self.create_main_layout()
         
         # Initialize variables
         self.devices = []
+        self.ports = []
+        self.vulnerabilities = []
+        self.scan_errors = 0
+        self.nmap_process = None
         self.scan_results = {}
         self.scan_thread = None
         self.stop_scan = False
@@ -79,6 +137,55 @@ class NetworkScannerApp(ctk.CTk):
         
         # Auto-detect network
         self.auto_detect_network()
+
+    def get_screen_size(self):
+        """Get the screen size in the same units CustomTkinter uses for windows"""
+        if platform.system() == "Windows":
+            # Tkinter can report the size before or after display scaling, Windows is exact
+            from ctypes import windll
+            scale = ctk.ScalingTracker.get_window_scaling(self)
+            return (int(windll.user32.GetSystemMetrics(0) / scale),
+                    int(windll.user32.GetSystemMetrics(1) / scale))
+        return self.winfo_screenwidth(), self.winfo_screenheight()
+
+    def setup_table_style(self):
+        """Give the tables the same dark look and text size as the rest of the window"""
+        self.scale = ctk.ScalingTracker.get_widget_scaling(self)
+        family = ctk.ThemeManager.theme["CTkFont"]["family"]
+        text_font = (family, -round(15 * self.scale))
+        style = ttk.Style(self)
+        style.theme_use("clam")
+        style.configure("Treeview", background="#2b2b2b", fieldbackground="#2b2b2b",
+                        foreground="#f0f0f0", borderwidth=0, font=text_font,
+                        rowheight=round(34 * self.scale))
+        style.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])  # No white border
+        style.configure("Tall.Treeview", rowheight=round(50 * self.scale))
+        style.configure("Treeview.Heading", background="#1f538d", foreground="white",
+                        relief="flat", padding=round(6 * self.scale),
+                        font=(family, -round(15 * self.scale), "bold"))
+        style.map("Treeview.Heading", background=[("active", "#14375e")])
+        style.map("Treeview", background=[("selected", "#1f6aa5")],
+                  foreground=[("selected", "white")])
+
+    def create_table(self, tab, column_widths, style="Treeview"):
+        """Create a table with scrollbars"""
+        tree_frame = ctk.CTkFrame(tab)
+        tree_frame.pack(fill="both", expand=True, padx=10, pady=10)
+        tree_frame.grid_rowconfigure(0, weight=1)
+        tree_frame.grid_columnconfigure(0, weight=1)
+        
+        tree = ttk.Treeview(tree_frame, columns=tuple(column_widths), show="headings", style=style)
+        for col, width in column_widths.items():
+            tree.heading(col, text=col, anchor="w")
+            tree.column(col, width=round(width * self.scale), minwidth=round(width * self.scale))
+        
+        v_scrollbar = ctk.CTkScrollbar(tree_frame, orientation="vertical", command=tree.yview)
+        h_scrollbar = ctk.CTkScrollbar(tree_frame, orientation="horizontal", command=tree.xview)
+        tree.configure(yscrollcommand=v_scrollbar.set, xscrollcommand=h_scrollbar.set)
+        tree.grid(row=0, column=0, sticky="nsew")
+        v_scrollbar.grid(row=0, column=1, sticky="ns")
+        h_scrollbar.grid(row=1, column=0, sticky="ew")
+        return tree
 
     def create_main_layout(self):
         """Create the main layout with sidebar and content area"""
@@ -96,16 +203,23 @@ class NetworkScannerApp(ctk.CTk):
 
     def create_sidebar(self):
         """Create the sidebar with controls"""
-        self.sidebar = ctk.CTkFrame(self.main_container, width=300)
+        self.sidebar = ctk.CTkFrame(self.main_container, width=340)
         self.sidebar.grid(row=0, column=0, padx=(0, 10), pady=0, sticky="nsew")
         self.sidebar.grid_propagate(False)
+        self.sidebar.grid_columnconfigure(0, weight=1)
+        self.sidebar.grid_rowconfigure(1, weight=1)
         
         # Title
         title_label = ctk.CTkLabel(
             self.sidebar, text="Network Scanner", 
-            font=ctk.CTkFont(size=20, weight="bold")
+            font=ctk.CTkFont(size=24, weight="bold")
         )
-        title_label.grid(row=0, column=0, padx=20, pady=(20, 10), sticky="w")
+        title_label.grid(row=0, column=0, padx=20, pady=(15, 5), sticky="w")
+        
+        # Settings scroll on small screens, buttons and status always stay visible
+        self.settings_frame = ctk.CTkScrollableFrame(self.sidebar, fg_color="transparent")
+        self.settings_frame.grid(row=1, column=0, padx=5, pady=0, sticky="nsew")
+        self.settings_frame.grid_columnconfigure(0, weight=1)
         
         # Network Configuration Section
         self.create_network_config_section()
@@ -121,8 +235,8 @@ class NetworkScannerApp(ctk.CTk):
 
     def create_network_config_section(self):
         """Create network configuration section"""
-        config_frame = ctk.CTkFrame(self.sidebar)
-        config_frame.grid(row=1, column=0, padx=20, pady=10, sticky="ew")
+        config_frame = ctk.CTkFrame(self.settings_frame)
+        config_frame.grid(row=0, column=0, padx=5, pady=5, sticky="ew")
         
         ctk.CTkLabel(config_frame, text="Network Configuration", 
                     font=ctk.CTkFont(weight="bold")).pack(pady=(10, 5))
@@ -147,8 +261,8 @@ class NetworkScannerApp(ctk.CTk):
 
     def create_scan_options_section(self):
         """Create scan options section"""
-        options_frame = ctk.CTkFrame(self.sidebar)
-        options_frame.grid(row=2, column=0, padx=20, pady=10, sticky="ew")
+        options_frame = ctk.CTkFrame(self.settings_frame)
+        options_frame.grid(row=1, column=0, padx=5, pady=5, sticky="ew")
         
         ctk.CTkLabel(options_frame, text="Scan Options", 
                     font=ctk.CTkFont(weight="bold")).pack(pady=(10, 5))
@@ -159,7 +273,7 @@ class NetworkScannerApp(ctk.CTk):
             options_frame, 
             values=["Network Discovery", "Port Scan", "Service Detection", 
                    "Vulnerability Scan", "Full Scan"],
-            width=260
+            width=260, state="readonly"
         )
         self.scan_type_combo.pack(padx=10, pady=(5, 10))
         self.scan_type_combo.set("Network Discovery")
@@ -169,7 +283,7 @@ class NetworkScannerApp(ctk.CTk):
         self.port_range_combo = ctk.CTkComboBox(
             options_frame,
             values=["Common Ports", "1-1024", "1-65535", "Custom"],
-            width=260
+            width=260, state="readonly"
         )
         self.port_range_combo.pack(padx=10, pady=(5, 5))
         self.port_range_combo.set("Common Ports")
@@ -194,7 +308,9 @@ class NetworkScannerApp(ctk.CTk):
     def create_control_buttons(self):
         """Create control buttons"""
         button_frame = ctk.CTkFrame(self.sidebar)
-        button_frame.grid(row=3, column=0, padx=20, pady=10, sticky="ew")
+        button_frame.grid(row=2, column=0, padx=15, pady=(8, 4), sticky="ew")
+        
+        button_frame.grid_columnconfigure((0, 1), weight=1, uniform="buttons")
         
         # Start scan button
         self.start_scan_btn = ctk.CTkButton(
@@ -202,7 +318,7 @@ class NetworkScannerApp(ctk.CTk):
             command=self.start_comprehensive_scan,
             font=ctk.CTkFont(weight="bold")
         )
-        self.start_scan_btn.pack(padx=10, pady=(15, 5), fill="x")
+        self.start_scan_btn.grid(row=0, column=0, columnspan=2, padx=10, pady=(10, 4), sticky="ew")
         
         # Stop scan button
         self.stop_scan_btn = ctk.CTkButton(
@@ -210,7 +326,7 @@ class NetworkScannerApp(ctk.CTk):
             fg_color="red", hover_color="dark red",
             command=self.stop_current_scan
         )
-        self.stop_scan_btn.pack(padx=10, pady=5, fill="x")
+        self.stop_scan_btn.grid(row=1, column=0, columnspan=2, padx=10, pady=4, sticky="ew")
         self.stop_scan_btn.configure(state="disabled")
         
         # Export results button
@@ -218,20 +334,20 @@ class NetworkScannerApp(ctk.CTk):
             button_frame, text="Export Results", height=35,
             command=self.export_results
         )
-        self.export_btn.pack(padx=10, pady=5, fill="x")
+        self.export_btn.grid(row=2, column=0, padx=(10, 4), pady=(4, 10), sticky="ew")
         
         # Clear results button
         self.clear_btn = ctk.CTkButton(
             button_frame, text="Clear Results", height=35,
-            fg_color="orange", hover_color="dark orange",
+            fg_color="orange", hover_color="dark orange", text_color="black",
             command=self.clear_results
         )
-        self.clear_btn.pack(padx=10, pady=(5, 15), fill="x")
+        self.clear_btn.grid(row=2, column=1, padx=(4, 10), pady=(4, 10), sticky="ew")
 
     def create_status_section(self):
         """Create status section"""
         status_frame = ctk.CTkFrame(self.sidebar)
-        status_frame.grid(row=4, column=0, padx=20, pady=10, sticky="ew")
+        status_frame.grid(row=3, column=0, padx=15, pady=(4, 12), sticky="ew")
         
         ctk.CTkLabel(status_frame, text="Status", 
                     font=ctk.CTkFont(weight="bold")).pack(pady=(10, 5))
@@ -242,8 +358,8 @@ class NetworkScannerApp(ctk.CTk):
         self.progress_bar.set(0)
         
         # Status label
-        self.status_label = ctk.CTkLabel(status_frame, text="Ready to scan")
-        self.status_label.pack(padx=10, pady=(5, 15))
+        self.status_label = ctk.CTkLabel(status_frame, text="Ready to scan", wraplength=270)
+        self.status_label.pack(padx=10, pady=(5, 10))
 
     def create_content_area(self):
         """Create the main content area with tabs"""
@@ -267,32 +383,10 @@ class NetworkScannerApp(ctk.CTk):
     def create_devices_tab(self):
         """Create devices tab"""
         devices_tab = self.tabview.add("Devices")
-        
-        # Create treeview with scrollbar
-        tree_frame = ctk.CTkFrame(devices_tab)
-        tree_frame.pack(fill="both", expand=True, padx=10, pady=10)
-        
-        # Treeview
-        columns = ("IP", "MAC", "Hostname", "Vendor", "OS", "Status", "Response Time")
-        self.devices_tree = ttk.Treeview(tree_frame, columns=columns, show="headings", height=15)
-        
-        # Configure column headings and widths
-        column_widths = {"IP": 120, "MAC": 150, "Hostname": 120, "Vendor": 120, 
-                        "OS": 100, "Status": 80, "Response Time": 100}
-        
-        for col in columns:
-            self.devices_tree.heading(col, text=col)
-            self.devices_tree.column(col, width=column_widths.get(col, 100))
-        
-        # Scrollbars
-        v_scrollbar = ttk.Scrollbar(tree_frame, orient="vertical", command=self.devices_tree.yview)
-        h_scrollbar = ttk.Scrollbar(tree_frame, orient="horizontal", command=self.devices_tree.xview)
-        self.devices_tree.configure(yscrollcommand=v_scrollbar.set, xscrollcommand=h_scrollbar.set)
-        
-        # Pack treeview and scrollbars
-        self.devices_tree.pack(side="left", fill="both", expand=True)
-        v_scrollbar.pack(side="right", fill="y")
-        h_scrollbar.pack(side="bottom", fill="x")
+        self.devices_tree = self.create_table(devices_tab, {
+            "IP": 115, "MAC": 150, "Hostname": 145, "Vendor": 175,
+            "OS": 150, "Status": 72, "Response Time": 130
+        })
         
         # Bind double-click event
         self.devices_tree.bind("<Double-1>", self.on_device_double_click)
@@ -300,61 +394,24 @@ class NetworkScannerApp(ctk.CTk):
     def create_ports_tab(self):
         """Create ports tab"""
         ports_tab = self.tabview.add("Ports")
-        
-        # Create treeview
-        tree_frame = ctk.CTkFrame(ports_tab)
-        tree_frame.pack(fill="both", expand=True, padx=10, pady=10)
-        
-        columns = ("IP", "Port", "Protocol", "Status", "Service", "Version", "Security")
-        self.ports_tree = ttk.Treeview(tree_frame, columns=columns, show="headings", height=15)
-        
-        column_widths = {"IP": 120, "Port": 60, "Protocol": 80, "Status": 80, 
-                        "Service": 100, "Version": 150, "Security": 100}
-        
-        for col in columns:
-            self.ports_tree.heading(col, text=col)
-            self.ports_tree.column(col, width=column_widths.get(col, 100))
-        
-        # Scrollbars
-        v_scrollbar = ttk.Scrollbar(tree_frame, orient="vertical", command=self.ports_tree.yview)
-        h_scrollbar = ttk.Scrollbar(tree_frame, orient="horizontal", command=self.ports_tree.xview)
-        self.ports_tree.configure(yscrollcommand=v_scrollbar.set, xscrollcommand=h_scrollbar.set)
-        
-        self.ports_tree.pack(side="left", fill="both", expand=True)
-        v_scrollbar.pack(side="right", fill="y")
-        h_scrollbar.pack(side="bottom", fill="x")
+        self.ports_tree = self.create_table(ports_tab, {
+            "IP": 125, "Port": 70, "Protocol": 85, "Status": 75,
+            "Service": 130, "Version": 190, "Security": 120
+        })
 
     def create_vulnerabilities_tab(self):
         """Create vulnerabilities tab"""
         vuln_tab = self.tabview.add("Vulnerabilities")
-        
-        tree_frame = ctk.CTkFrame(vuln_tab)
-        tree_frame.pack(fill="both", expand=True, padx=10, pady=10)
-        
-        columns = ("IP", "Port", "Vulnerability", "Severity", "Description", "Recommendation")
-        self.vuln_tree = ttk.Treeview(tree_frame, columns=columns, show="headings", height=15)
-        
-        column_widths = {"IP": 120, "Port": 60, "Vulnerability": 150, "Severity": 80, 
-                        "Description": 200, "Recommendation": 200}
-        
-        for col in columns:
-            self.vuln_tree.heading(col, text=col)
-            self.vuln_tree.column(col, width=column_widths.get(col, 100))
+        self.vuln_tree = self.create_table(vuln_tab, {
+            "IP": 125, "Port": 60, "Vulnerability": 165, "Severity": 85,
+            "Description": 165, "Recommendation": 200
+        }, style="Tall.Treeview")
         
         # Configure row colors based on severity
-        self.vuln_tree.tag_configure("critical", background="#ff4444")
-        self.vuln_tree.tag_configure("high", background="#ff8844")
-        self.vuln_tree.tag_configure("medium", background="#ffaa44")
-        self.vuln_tree.tag_configure("low", background="#88aa44")
-        
-        # Scrollbars
-        v_scrollbar = ttk.Scrollbar(tree_frame, orient="vertical", command=self.vuln_tree.yview)
-        h_scrollbar = ttk.Scrollbar(tree_frame, orient="horizontal", command=self.vuln_tree.xview)
-        self.vuln_tree.configure(yscrollcommand=v_scrollbar.set, xscrollcommand=h_scrollbar.set)
-        
-        self.vuln_tree.pack(side="left", fill="both", expand=True)
-        v_scrollbar.pack(side="right", fill="y")
-        h_scrollbar.pack(side="bottom", fill="x")
+        self.vuln_tree.tag_configure("critical", background="#ff4444", foreground="black")
+        self.vuln_tree.tag_configure("high", background="#ff8844", foreground="black")
+        self.vuln_tree.tag_configure("medium", background="#ffaa44", foreground="black")
+        self.vuln_tree.tag_configure("low", background="#88aa44", foreground="black")
 
     def create_network_map_tab(self):
         """Create network topology visualization tab"""
@@ -364,7 +421,7 @@ class NetworkScannerApp(ctk.CTk):
         summary_frame = ctk.CTkFrame(map_tab)
         summary_frame.pack(fill="x", padx=10, pady=(10, 5))
         
-        self.network_summary = ctk.CTkTextbox(summary_frame, height=100)
+        self.network_summary = ctk.CTkTextbox(summary_frame, height=190)
         self.network_summary.pack(fill="x", padx=10, pady=10)
         
         # Network details frame
@@ -403,7 +460,8 @@ class NetworkScannerApp(ctk.CTk):
         presets_frame = ctk.CTkFrame(chat_tab)
         presets_frame.pack(fill="x", padx=10, pady=(0, 10))
         
-        ctk.CTkLabel(presets_frame, text="Quick Questions:").pack(anchor="w", padx=10, pady=(10, 5))
+        presets_frame.grid_columnconfigure((0, 1), weight=1)
+        ctk.CTkLabel(presets_frame, text="Quick Questions:").grid(row=0, column=0, sticky="w", padx=10, pady=(10, 5))
         
         preset_questions = [
             "Analyze my scan results for security issues",
@@ -417,7 +475,7 @@ class NetworkScannerApp(ctk.CTk):
                 presets_frame, text=question, height=30,
                 command=lambda q=question: self.ask_preset_question(q)
             )
-            btn.pack(side="left", padx=5, pady=(5, 10))
+            btn.grid(row=1 + i // 2, column=i % 2, padx=5, pady=5, sticky="ew")
         
         # Initialize chat
         if GENAI_API_KEY:
@@ -442,23 +500,7 @@ class NetworkScannerApp(ctk.CTk):
     def auto_detect_network(self):
         """Auto-detect the current network"""
         try:
-            # Get default gateway
-            if platform.system() == "Windows":
-                result = subprocess.run(["ipconfig"], capture_output=True, text=True)
-                output = result.stdout
-            else:
-                result = subprocess.run(["ip", "route", "show", "default"], capture_output=True, text=True)
-                output = result.stdout
-            
-            # Extract network information
-            import socket
-            hostname = socket.gethostname()
-            local_ip = socket.gethostbyname(hostname)
-            
-            # Determine network range
-            ip_parts = local_ip.split('.')
-            network_range = f"{ip_parts[0]}.{ip_parts[1]}.{ip_parts[2]}.0/24"
-            
+            network_range = get_local_network()
             self.log_message("System", f"Auto-detected network: {network_range}")
             
             # Update combo box
@@ -481,25 +523,27 @@ class NetworkScannerApp(ctk.CTk):
             messagebox.showwarning("Scan in Progress", "Please wait for the current scan to complete.")
             return
         
-        # Get network range
-        network = self.network_combo.get()
+        # Get network range (a custom network always wins)
+        network = self.custom_network_entry.get().strip() or self.network_combo.get()
         if network == "Auto-detect":
             try:
-                hostname = socket.gethostname()
-                local_ip = socket.gethostbyname(hostname)
-                ip_parts = local_ip.split('.')
-                network = f"{ip_parts[0]}.{ip_parts[1]}.{ip_parts[2]}.0/24"
+                network = get_local_network()
             except Exception as e:
                 messagebox.showerror("Error", f"Failed to auto-detect network: {str(e)}")
                 return
-        elif self.custom_network_entry.get():
-            network = self.custom_network_entry.get()
         
         # Validate network range
         try:
             ipaddress.ip_network(network, strict=False)
         except ValueError:
             messagebox.showerror("Invalid Network", "Please enter a valid network range (e.g., 192.168.1.0/24)")
+            return
+        
+        # Validate ports
+        try:
+            port_range = self.get_port_range()
+        except ValueError as e:
+            messagebox.showerror("Invalid Ports", f"{e}. Use ports from 1 to 65535, such as 80,443 or 1-1024")
             return
         
         # Clear previous results
@@ -509,7 +553,7 @@ class NetworkScannerApp(ctk.CTk):
         self.stop_scan = False
         self.scan_thread = threading.Thread(
             target=self.comprehensive_scan_thread, 
-            args=(network,), 
+            args=(network, self.scan_type_combo.get(), port_range, int(self.speed_slider.get())), 
             daemon=True
         )
         
@@ -517,67 +561,100 @@ class NetworkScannerApp(ctk.CTk):
         self.start_scan_btn.configure(state="disabled")
         self.stop_scan_btn.configure(state="normal")
         self.progress_bar.set(0)
-        self.status_label.configure(text="Starting scan...")
+        self.status_label.configure(text=f"Starting scan on {network}...")
         
         self.scan_thread.start()
         self.monitor_scan_thread()
 
-    def comprehensive_scan_thread(self, network):
+    def comprehensive_scan_thread(self, network, scan_type, port_range, speed):
         """Comprehensive network scanning thread"""
+        self.scan_errors = 0
         try:
-            scan_type = self.scan_type_combo.get()
             self.log_message("Scan", f"Starting {scan_type} on {network}")
             
+            # Every scan type except discovery needs Nmap, so check before starting
+            scanner = None
+            if scan_type != "Network Discovery":
+                scanner = self.create_nmap_scanner()
+            
             # Phase 1: Network Discovery
-            self.update_status("Discovering devices...", 0.1)
-            devices = self.discover_devices(network)
+            self.update_status(f"Discovering devices on {network}...", 0.1)
+            devices = self.discover_devices(network, speed)
             
-            if self.stop_scan:
-                return
-            
-            # Phase 2: OS Detection and Service Detection
-            if scan_type in ["Service Detection", "Full Scan"]:
+            # Phase 2: OS and Service Detection
+            if scan_type == "Service Detection" and not self.stop_scan:
                 self.update_status("Detecting services...", 0.3)
-                self.detect_services(devices)
+                self.scan_devices(scanner, devices, ["-O"], speed)
             
-            if self.stop_scan:
-                return
-            
-            # Phase 3: Port Scanning
-            if scan_type in ["Port Scan", "Full Scan"]:
-                self.update_status("Scanning ports...", 0.5)
-                self.scan_ports_comprehensive(devices)
-            
-            if self.stop_scan:
-                return
+            # Phase 3: Port Scanning (a full scan also detects the OS)
+            if scan_type in ["Port Scan", "Vulnerability Scan", "Full Scan"] and not self.stop_scan:
+                self.update_status("Scanning ports...", 0.3)
+                arguments = ["-sS", "-p", port_range]
+                if scan_type == "Full Scan":
+                    arguments.append("-O")
+                self.scan_devices(scanner, devices, arguments, speed)
             
             # Phase 4: Vulnerability Assessment
-            if scan_type in ["Vulnerability Scan", "Full Scan"]:
-                self.update_status("Checking vulnerabilities...", 0.7)
+            if scan_type in ["Vulnerability Scan", "Full Scan"] and not self.stop_scan:
+                self.update_status("Checking vulnerabilities...", 0.9)
                 self.vulnerability_assessment()
             
             # Phase 5: Generate Network Map
-            self.update_status("Generating network map...", 0.9)
-            self.generate_network_map()
+            self.after(0, self.generate_network_map)
             
-            self.update_status("Scan completed successfully!", 1.0)
+            if self.stop_scan:
+                self.update_status("Scan stopped", 0)
+                return
+            
+            if self.scan_errors:
+                self.update_status(f"Finished with {self.scan_errors} error(s) - see the Logs tab", 1.0)
+            elif not self.devices:
+                self.update_status("No devices found on this network", 1.0)
+            else:
+                self.update_status("Scan completed successfully!", 1.0)
             self.log_message("Scan", f"Completed {scan_type} - Found {len(self.devices)} devices")
             
+        except ScanError as e:
+            self.log_message("Error", str(e))
+            self.update_status("Scan failed", 0)
+            self.after(0, messagebox.showerror, "Scan Failed", str(e))
         except Exception as e:
             self.log_message("Error", f"Scan failed: {str(e)}")
-            self.after(0, self.update_status, "Scan failed", 0)
+            self.update_status("Scan failed - see the Logs tab", 0)
 
-    def discover_devices(self, network):
-        """Discover devices on the network"""
+    def create_nmap_scanner(self):
+        """Create the Nmap scanner, or explain that Nmap is missing"""
         try:
-            # Use ARP scan for fast discovery
-            arp = ARP(pdst=network)
-            ether = Ether(dst="ff:ff:ff:ff:ff:ff")
-            packet = ether / arp
+            return nmap.PortScanner()
+        except nmap.PortScannerError:
+            raise ScanError("Nmap is not installed. Install it from https://nmap.org/download.html, "
+                            "then start the program again.")
+
+    def discover_devices(self, network, speed):
+        """Discover devices on the network"""
+        addresses = (str(ip) for ip in ipaddress.ip_network(network, strict=False))
+        first_address = next(addresses)
+        interface, source_ip, gateway = conf.route.route(first_address, verbose=0)
+        if gateway != "0.0.0.0" or source_ip == "0.0.0.0":
+            raise ScanError(f"This computer is not connected to {network}. "
+                            "The scanner only finds devices on a network you are connected to.")
+        
+        devices = []
+        batch = [first_address] + list(islice(addresses, 31))
+        while batch and not self.stop_scan:
+            # Use ARP scan for fast discovery, in small batches so Stop works quickly
+            packets = Ether(dst="ff:ff:ff:ff:ff:ff") / ARP(pdst=batch)
+            try:
+                result = srp(packets, timeout=1, verbose=0, inter=ARP_DELAY[speed], iface=interface)[0]
+            except PermissionError:
+                raise ScanError("Scanning needs administrator rights. "
+                                "Run the program as Administrator (Windows) or with sudo (Linux).")
+            except Exception as e:
+                if "pcap" in str(e).lower():
+                    raise ScanError("Npcap is not installed. It comes with the Nmap installer: "
+                                    "https://nmap.org/download.html")
+                raise
             
-            result = srp(packet, timeout=3, verbose=0, inter=0.1)[0]
-            
-            devices = []
             for sent, received in result:
                 if self.stop_scan:
                     break
@@ -599,81 +676,76 @@ class NetworkScannerApp(ctk.CTk):
                 self.after(0, self.add_device_to_tree, device)
                 self.log_message("Discovery", f"Found device: {device['ip']} ({device['mac']})")
             
-            return devices
+            batch = list(islice(addresses, 32))
+        
+        return devices
+
+    def run_nmap(self, scanner, ip, arguments):
+        """Run Nmap on one device. Stop Scan can end it at any time"""
+        command = [scanner._nmap_path, "-oX", "-", "-sV", "--version-intensity", "5", *arguments, ip]
+        flags = subprocess.CREATE_NO_WINDOW if platform.system() == "Windows" else 0
+        self.nmap_process = subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags
+        )
+        if self.stop_scan:
+            self.nmap_process.terminate()
+        output, errors = self.nmap_process.communicate()
+        return_code = self.nmap_process.returncode
+        self.nmap_process = None
+        
+        if self.stop_scan:
+            return None
+        if return_code != 0:
+            raise RuntimeError(errors.decode(errors="replace").strip() or f"Nmap exit code {return_code}")
+        scanner.analyse_nmap_xml_scan(output.decode("utf-8", errors="replace"))
+        return scanner[ip] if ip in scanner.all_hosts() else None
+
+    def scan_devices(self, scanner, devices, arguments, speed):
+        """Scan the ports and services of every discovered device"""
+        for index, device in enumerate(devices):
+            if self.stop_scan:
+                break
             
-        except Exception as e:
-            self.log_message("Error", f"Device discovery failed: {str(e)}")
-            return []
-
-    def detect_services(self, devices):
-        """Detect services and OS on discovered devices"""
-        scanner = nmap.PortScanner()
-        
-        for device in devices:
-            if self.stop_scan:
-                break
-                
+            self.update_status(f"Scanning {device['ip']} ({index + 1} of {len(devices)})...",
+                               0.3 + 0.6 * index / len(devices))
             try:
-                # OS detection scan
-                scanner.scan(device["ip"], arguments="-O -sV --version-intensity 5")
-                
-                if device["ip"] in scanner.all_hosts():
-                    host_info = scanner[device["ip"]]
-                    
-                    # OS detection
-                    if "osmatch" in host_info:
-                        os_matches = host_info["osmatch"]
-                        if os_matches:
-                            device["os"] = os_matches[0]["name"]
-                    
-                    # Update device info
-                    self.after(0, self.update_device_in_tree, device)
-                    
-            except Exception as e:
-                self.log_message("Error", f"Service detection failed for {device['ip']}: {str(e)}")
-
-    def scan_ports_comprehensive(self, devices):
-        """Comprehensive port scanning"""
-        scanner = nmap.PortScanner()
-        port_range = self.get_port_range()
-        
-        for device in devices:
-            if self.stop_scan:
-                break
-                
-            try:
-                arguments = f"-sS -sV -p {port_range} --version-intensity 5"
-                scanner.scan(device["ip"], arguments=arguments)
-                
-                if device["ip"] not in scanner.all_hosts():
+                host_info = self.run_nmap(scanner, device["ip"], NMAP_SPEED[speed] + arguments)
+                if host_info is None:
                     continue
                 
-                host_info = scanner[device["ip"]]
+                # OS detection
+                os_matches = host_info.get("osmatch")
+                if os_matches:
+                    device["os"] = os_matches[0]["name"]
+                    self.after(0, self.update_device_in_tree, device)
                 
-                for proto in host_info.all_protocols():
-                    for port in host_info[proto].keys():
-                        if self.stop_scan:
-                            break
-                        
-                        port_info = host_info[proto][port]
-                        
-                        if port_info["state"] == "open":
-                            service_info = {
-                                "ip": device["ip"],
-                                "port": port,
-                                "protocol": proto,
-                                "status": port_info["state"],
-                                "service": port_info.get("name", "unknown"),
-                                "version": port_info.get("version", ""),
-                                "security": self.assess_port_security(port, port_info.get("name", ""))
-                            }
-                            
-                            self.after(0, self.add_port_to_tree, service_info)
-                            self.log_message("Port Scan", 
-                                f"Open port found: {device['ip']}:{port}/{proto} ({service_info['service']})")
+                self.save_open_ports(device["ip"], host_info)
                 
             except Exception as e:
-                self.log_message("Error", f"Port scan failed for {device['ip']}: {str(e)}")
+                self.scan_errors += 1
+                self.log_message("Error", f"Scan failed for {device['ip']}: {str(e)}")
+
+    def save_open_ports(self, ip, host_info):
+        """Save the open ports Nmap found on a device"""
+        for proto in host_info.all_protocols():
+            for port, port_info in host_info[proto].items():
+                if port_info["state"] != "open":
+                    continue
+                
+                service_info = {
+                    "ip": ip,
+                    "port": port,
+                    "protocol": proto,
+                    "status": port_info["state"],
+                    "service": port_info.get("name", "unknown"),
+                    "version": f"{port_info.get('product', '')} {port_info.get('version', '')}".strip(),
+                    "security": self.assess_port_security(port, port_info.get("name", ""))
+                }
+                
+                self.ports.append(service_info)
+                self.after(0, self.add_port_to_tree, service_info)
+                self.log_message("Port Scan", 
+                    f"Open port found: {ip}:{port}/{proto} ({service_info['service']})")
 
     def vulnerability_assessment(self):
         """Perform basic vulnerability assessment"""
@@ -691,24 +763,21 @@ class NetworkScannerApp(ctk.CTk):
         }
         
         # Check for vulnerabilities based on open ports
-        for item in self.ports_tree.get_children():
-            if self.stop_scan:
-                break
-                
-            values = self.ports_tree.item(item)["values"]
-            ip, port, protocol, status, service = values[:5]
+        for port_info in self.ports:
+            ip, port = port_info["ip"], port_info["port"]
             
-            if status == "open" and int(port) in vulnerable_services:
-                vuln_info = vulnerable_services[int(port)]
+            if port in vulnerable_services:
+                vuln_info = vulnerable_services[port]
                 vulnerability = {
                     "ip": ip,
                     "port": port,
                     "vulnerability": vuln_info["vuln"],
                     "severity": vuln_info["severity"],
                     "description": f"{vuln_info['service']} service detected on port {port}",
-                    "recommendation": self.get_security_recommendation(int(port), vuln_info["service"])
+                    "recommendation": self.get_security_recommendation(port, vuln_info["service"])
                 }
                 
+                self.vulnerabilities.append(vulnerability)
                 self.after(0, self.add_vulnerability_to_tree, vulnerability)
                 self.log_message("Vulnerability", 
                     f"Found {vuln_info['severity']} vulnerability: {vuln_info['vuln']} on {ip}:{port}")
@@ -718,13 +787,13 @@ class NetworkScannerApp(ctk.CTk):
         port_selection = self.port_range_combo.get()
         
         if port_selection == "Common Ports":
-            return "21,22,23,25,53,80,110,135,139,143,443,445,993,995,1723,3306,3389,5432,5900"
+            return COMMON_PORTS
         elif port_selection == "1-1024":
             return "1-1024"
         elif port_selection == "1-65535":
             return "1-65535"
         elif port_selection == "Custom":
-            return self.custom_port_entry.get() or "1-1024"
+            return validate_ports(self.custom_port_entry.get())
         else:
             return "1-1024"
 
@@ -732,18 +801,15 @@ class NetworkScannerApp(ctk.CTk):
         """Get hostname for IP address"""
         try:
             return socket.gethostbyaddr(ip)[0]
-        except:
+        except OSError:
             return "Unknown"
 
     def get_mac_vendor(self, mac):
         """Get vendor information from MAC address"""
-        try:
-            # Use MAC vendor lookup API
-            response = requests.get(f"https://api.macvendors.com/{mac}", timeout=2)
-            if response.status_code == 200:
-                return response.text
-        except:
-            pass
+        # Scapy ships with the official vendor list, so no address leaves this computer
+        vendor = conf.manufdb._get_manuf(mac)
+        if vendor and vendor.lower() != mac.lower():
+            return vendor
         
         # Fallback to common vendor prefixes
         vendor_prefixes = {
@@ -766,7 +832,7 @@ class NetworkScannerApp(ctk.CTk):
             reply = sr1(packet, timeout=2, verbose=0)
             if reply:
                 return f"{(time.time() - start_time) * 1000:.1f}ms"
-        except:
+        except Exception:
             pass
         return "N/A"
 
@@ -805,11 +871,11 @@ class NetworkScannerApp(ctk.CTk):
         try:
             # Network summary
             total_devices = len(self.devices)
-            total_ports = len(self.ports_tree.get_children())
-            total_vulns = len(self.vuln_tree.get_children())
+            total_ports = len(self.ports)
+            total_vulns = len(self.vulnerabilities)
             
             summary = f"""Network Scan Summary
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 Total Devices Found: {total_devices}
 Total Open Ports: {total_ports}
@@ -847,9 +913,8 @@ Scan completed at: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
             details += "\nCommon Services Found:\n"
             service_count = {}
             
-            for item in self.ports_tree.get_children():
-                values = self.ports_tree.item(item)["values"]
-                service = values[4] if len(values) > 4 else "unknown"
+            for port_info in self.ports:
+                service = port_info["service"]
                 service_count[service] = service_count.get(service, 0) + 1
             
             for service, count in sorted(service_count.items(), key=lambda x: x[1], reverse=True)[:10]:
@@ -860,8 +925,7 @@ Scan completed at: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
             if total_vulns > 0:
                 details += f"  ⚠️  {total_vulns} vulnerabilities found - review immediately\n"
             
-            high_risk_count = sum(1 for item in self.ports_tree.get_children() 
-                                if "High Risk" in str(self.ports_tree.item(item)["values"]))
+            high_risk_count = sum(1 for port_info in self.ports if port_info["security"] == "High Risk")
             if high_risk_count > 0:
                 details += f"  🔴 {high_risk_count} high-risk services detected\n"
             
@@ -923,17 +987,16 @@ Scan completed at: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
         values = (
             vuln_info["ip"],
             vuln_info["port"],
-            vuln_info["vulnerability"],
+            textwrap.fill(vuln_info["vulnerability"], 20),
             vuln_info["severity"],
-            vuln_info["description"],
-            vuln_info["recommendation"]
+            textwrap.fill(vuln_info["description"], 20),
+            textwrap.fill(vuln_info["recommendation"], 26)
         )
         
         # Set color based on severity
         severity = vuln_info["severity"].lower()
         item = self.vuln_tree.insert("", "end", values=values)
         if severity in ["critical", "high", "medium", "low"]:
-            self.vuln_tree.set(item, "#0", "")
             self.vuln_tree.item(item, tags=(severity,))
 
     def on_device_double_click(self, event):
@@ -979,22 +1042,18 @@ Open Ports:
 """
             
             # Add port information
-            for item in self.ports_tree.get_children():
-                port_values = self.ports_tree.item(item)["values"]
-                if port_values[0] == ip:
-                    details += f"  • Port {port_values[1]}/{port_values[2]} - {port_values[4]} ({port_values[5]})\n"
+            for port in self.ports:
+                if port["ip"] == ip:
+                    details += f"  • Port {port['port']}/{port['protocol']} - {port['service']} ({port['version']})\n"
             
             # Add vulnerability information
-            vuln_found = False
-            for item in self.vuln_tree.get_children():
-                vuln_values = self.vuln_tree.item(item)["values"]
-                if vuln_values[0] == ip:
-                    if not vuln_found:
-                        details += "\nVulnerabilities:\n"
-                        vuln_found = True
-                    details += f"  ⚠️  {vuln_values[2]} (Severity: {vuln_values[3]})\n"
-                    details += f"      {vuln_values[4]}\n"
-                    details += f"      Recommendation: {vuln_values[5]}\n\n"
+            device_vulns = [vuln for vuln in self.vulnerabilities if vuln["ip"] == ip]
+            if device_vulns:
+                details += "\nVulnerabilities:\n"
+            for vuln in device_vulns:
+                details += f"  ⚠️  {vuln['vulnerability']} (Severity: {vuln['severity']})\n"
+                details += f"      {vuln['description']}\n"
+                details += f"      Recommendation: {vuln['recommendation']}\n\n"
             
             details_text.insert("1.0", details)
 
@@ -1006,6 +1065,10 @@ Open Ports:
     def stop_current_scan(self):
         """Stop the current scan"""
         self.stop_scan = True
+        process = self.nmap_process
+        if process:
+            process.terminate()
+        self.status_label.configure(text="Stopping...")
         self.log_message("Scan", "Scan stopped by user")
 
     def monitor_scan_thread(self):
@@ -1025,6 +1088,8 @@ Open Ports:
         self.network_summary.delete("1.0", "end")
         self.network_details.delete("1.0", "end")
         self.devices = []
+        self.ports = []
+        self.vulnerabilities = []
         self.scan_results = {}
         self.progress_bar.set(0)
         self.status_label.configure(text="Ready to scan")
@@ -1047,41 +1112,16 @@ Open Ports:
                 export_data = {
                     "scan_timestamp": datetime.now().isoformat(),
                     "devices": self.devices,
-                    "ports": [],
-                    "vulnerabilities": []
+                    "ports": self.ports,
+                    "vulnerabilities": self.vulnerabilities
                 }
-                
-                # Add port data
-                for item in self.ports_tree.get_children():
-                    values = self.ports_tree.item(item)["values"]
-                    export_data["ports"].append({
-                        "ip": values[0],
-                        "port": values[1],
-                        "protocol": values[2],
-                        "status": values[3],
-                        "service": values[4],
-                        "version": values[5],
-                        "security": values[6]
-                    })
-                
-                # Add vulnerability data
-                for item in self.vuln_tree.get_children():
-                    values = self.vuln_tree.item(item)["values"]
-                    export_data["vulnerabilities"].append({
-                        "ip": values[0],
-                        "port": values[1],
-                        "vulnerability": values[2],
-                        "severity": values[3],
-                        "description": values[4],
-                        "recommendation": values[5]
-                    })
                 
                 # Write to file
                 if filename.endswith('.json'):
-                    with open(filename, 'w') as f:
-                        json.dump(export_data, f, indent=2)
+                    with open(filename, 'w', encoding='utf-8') as f:
+                        json.dump(export_data, f, indent=2, ensure_ascii=False)
                 else:
-                    with open(filename, 'w') as f:
+                    with open(filename, 'w', encoding='utf-8') as f:
                         f.write(f"Network Scan Results\n")
                         f.write(f"Timestamp: {export_data['scan_timestamp']}\n\n")
                         
@@ -1206,8 +1246,16 @@ Current scan results context:
         """Add a message to the log display"""
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         log_entry = f"[{timestamp}] {category}: {message}\n"
+        if threading.current_thread() is threading.main_thread():
+            self.write_log(log_entry)
+        else:
+            self.after(0, self.write_log, log_entry)
+
+    def write_log(self, log_entry):
+        """Write one line in the log display"""
         self.log_display.insert("end", log_entry)
         self.log_display.see("end")
+
 
 if __name__ == "__main__":
     try:
