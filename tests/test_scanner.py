@@ -1,4 +1,5 @@
 """Tests for the network scanner. They never scan a real network."""
+import contextlib
 import importlib
 import json
 import shutil
@@ -222,8 +223,9 @@ class ScannerTests(unittest.TestCase):
         try:
             while True:
                 connection, _ = server.accept()
-                connection.sendall(b"SSH-2.0-OpenSSH_9.6\r\n")
-                connection.close()
+                # Without admin rights Nmap closes its first connection early. Keep answering the next ones
+                with connection, contextlib.suppress(OSError):
+                    connection.sendall(b"SSH-2.0-OpenSSH_9.6\r\n")
         except OSError:
             pass
 
