@@ -55,6 +55,7 @@ class IdentifyTests(unittest.TestCase):
         self.check("Printer", "Likely", ports={9100})
         self.check("Camera", "Likely", vendor="Hangzhou Hikvision")
         self.check("Phone", "Guess", mac="9a:11:22:00:00:01")
+        self.check("Computer", "Likely", mac="9a:11:22:00:00:01", os="Microsoft Windows 10 - 11 (100%)")
         self.check("Unknown", "Unknown", mac="00:11:22:00:00:01")
 
     def test_name_shown(self):

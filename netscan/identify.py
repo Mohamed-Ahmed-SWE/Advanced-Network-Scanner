@@ -78,6 +78,8 @@ def identify(device, ports=()):
             return kind, "Likely", f"Its name is '{name}'"
     if device.get("nmap_type") in NMAP_TYPES:
         return NMAP_TYPES[device["nmap_type"]], "Likely", "Nmap recognised how it answers"
+    if re.match(r"Microsoft Windows (\d|XP|Vista)", device.get("os", "")):
+        return "Computer", "Likely", "Nmap recognised Windows"
     vendor = device.get("vendor", "")
     for pattern, kind, confidence in VENDORS:
         if re.search(pattern, vendor, re.I):
