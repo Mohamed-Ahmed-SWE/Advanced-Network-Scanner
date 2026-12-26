@@ -2,6 +2,7 @@
 import math
 import threading
 import tkinter as tk
+from collections import Counter
 
 import customtkinter as ctk
 from PIL import ImageTk
@@ -50,7 +51,7 @@ class SecurityPage(ctk.CTkFrame):
         self.text = ctk.CTkTextbox(card, height=108, fg_color=t["card2"], text_color=t["text"], font=t.font(15),
                                    wrap="word", corner_radius=10, state="disabled")
         self.text.grid(row=2, column=0, sticky="ew", padx=14, pady=(8, 14))
-        self.findings_table.bind("<<TreeviewSelect>>", lambda _: self.show_finding())
+        self.findings_table.bind("<<TreeviewSelect>>", lambda *_: self.show_finding())
         self.dots = {s: ImageTk.PhotoImage(drawing.dot(t.px(12), t[s]), master=card) for s in SEVERITIES}
         self.refresh()
 
@@ -67,8 +68,9 @@ class SecurityPage(ctk.CTkFrame):
                                                finding["vulnerability"], finding["description"]))
         self.ports_table.delete(*self.ports_table.get_children())
         for port in self.app.ports:
-            self.ports_table.insert("", "end", values=(self.app.name_of(port["ip"]), f"{port['port']}/{port['protocol']}",
-                                                       port["service"], port["version"] or "-", port["security"]))
+            number = f"{port['port']}/{port['protocol']}"
+            self.ports_table.insert("", "end", values=(self.app.name_of(port["ip"]), number, port["service"],
+                                                       port["version"] or "-", port["security"]))
         shown, hidden = self.findings_frame, self.ports_frame
         if self.view.get() == "Open ports":
             shown, hidden = hidden, shown
@@ -98,11 +100,18 @@ class MapPage(ctk.CTkFrame):
         super().__init__(parent, fg_color="transparent")
         self.app, self.theme = app, app.theme
         self.images = []
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(0, weight=1)
         card = self.theme.card(self)
-        card.pack(fill="both", expand=True)
+        card.grid(row=0, column=0, sticky="nsew")
+        t = self.theme
+        self.summary = ctk.CTkTextbox(self, width=270, fg_color=t["card"], corner_radius=14, text_color=t["text"],
+                                      font=t.font(15), wrap="word", scrollbar_button_color=t["line"], state="disabled")
+        self.summary.grid(row=0, column=1, sticky="ns", padx=(12, 0))
+        self.summary.tag_config("title", foreground=t["accent"])
         self.canvas = tk.Canvas(card, bg=self.theme["card"], highlightthickness=0)
         self.canvas.pack(fill="both", expand=True, padx=14, pady=14)
-        self.canvas.bind("<Configure>", lambda _: self.refresh())
+        self.canvas.bind("<Configure>", lambda *_: self.refresh())
 
     def refresh(self):
         t, canvas = self.theme, self.canvas
@@ -110,6 +119,7 @@ class MapPage(ctk.CTkFrame):
         self.images.clear()
         width, height = canvas.winfo_width(), canvas.winfo_height()
         devices = self.app.devices
+        self.write_summary()
         if not devices:
             canvas.create_text(width / 2, height / 2, text="Scan a network to draw its map.", fill=t["muted"],
                                font=t.canvas_font(16))
@@ -136,6 +146,22 @@ class MapPage(ctk.CTkFrame):
             y = height - t.px(14 + 22 * (len(SEVERITIES) - 1 - index))
             canvas.create_line(0, y, t.px(22), y, fill=t[severity], width=t.px(3))
             canvas.create_text(t.px(30), y, text=severity, anchor="w", fill=t["muted"], font=t.canvas_font(13))
+
+    def write_summary(self):
+        app = self.app
+        groups = [("Network summary", [("Devices", len(app.devices)), ("Open ports", len(app.ports)),
+                                       ("Findings", len(app.findings))])]
+        for title, table, key in (("Device types", app.devices, "type"), ("Systems", app.devices, "os"),
+                                  ("Makers", app.devices, "vendor"), ("Services", app.ports, "service")):
+            groups.append((title, Counter(item[key] for item in table).most_common(10)))
+        self.summary.configure(state="normal")
+        self.summary.delete("1.0", "end")
+        for title, rows in groups:
+            if rows:
+                self.summary.insert("end", title + "\n", "title")
+                self.summary.insert("end", "\n".join(f"{count}  {name}" if title != "Network summary" else
+                                                     f"{name}: {count}" for name, count in rows) + "\n\n")
+        self.summary.configure(state="disabled")
 
     def draw_device(self, device, x, y, size):
         t = self.theme
@@ -177,7 +203,7 @@ class AssistantPage(ctk.CTkFrame):
         bottom.grid_columnconfigure(0, weight=1)
         self.entry = t.entry(bottom, "Ask about your network...")
         self.entry.grid(row=0, column=0, sticky="ew", padx=(0, 8))
-        self.entry.bind("<Return>", lambda _: self.ask(self.entry.get()))
+        self.entry.bind("<Return>", lambda *_: self.ask(self.entry.get()))
         self.send = t.button(bottom, "Send", lambda: self.ask(self.entry.get()), "main", width=100)
         self.send.grid(row=0, column=1)
         for question, answer in app.chat:

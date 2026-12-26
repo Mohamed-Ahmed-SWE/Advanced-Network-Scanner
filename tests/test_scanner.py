@@ -15,8 +15,9 @@ from unittest import mock
 import nmap
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from netscan import assistant, cve, names, network, report, scanner, traffic  # noqa: E402
+from netscan import assistant, cve, geo, history, names, network, report, scanner, traffic  # noqa: E402
 from netscan.identify import display_name, identify  # noqa: E402
+from netscan.ui.theme import PALETTES, contrast, make_readable  # noqa: E402
 
 
 def make_device(**details):
@@ -144,7 +145,6 @@ class ScannerTests(unittest.TestCase):
 
     def scan(self, scan_type, ports, **settings):
         def discover(_):
-            self.engine.known = self.engine.load_known()
             self.engine.add_device(make_device())
         with mock.patch.object(self.engine, "create_nmap"), mock.patch.object(self.engine, "add_names"), \
              mock.patch.object(self.engine, "discover", discover), \
@@ -167,9 +167,17 @@ class ScannerTests(unittest.TestCase):
     def test_new_device_is_marked_only_after_the_first_scan(self):
         self.scan("Network Discovery", {})
         self.assertFalse(self.engine.devices[0]["is_new"])
-        self.known.write_text("[]")
+        self.scan("Network Discovery", {})
+        self.assertFalse(self.engine.devices[0]["is_new"])
+        self.known.write_text(json.dumps({"10.0.0.0/24": ["00:00:00:00:00:09"]}))
         self.scan("Network Discovery", {})
         self.assertTrue(self.engine.devices[0]["is_new"])
+
+    def test_another_network_does_not_raise_an_alert(self):
+        self.known.write_text(json.dumps({"router of the cafe": ["00:00:00:00:00:09"]}))
+        self.scan("Network Discovery", {})
+        self.assertFalse(self.engine.devices[0]["is_new"])
+        self.assertIn("router of the cafe", self.engine.load_known())
 
     def test_missing_nmap_is_explained(self):
         with mock.patch.object(scanner.nmap, "PortScanner", side_effect=nmap.PortScannerError("missing")):
@@ -204,6 +212,79 @@ class ScannerTests(unittest.TestCase):
                 connection.close()
         except OSError:
             pass
+
+
+class CountryTests(unittest.TestCase):
+    ROWS = ["0.0.0.0,0.255.255.255,ZZ", "1.0.0.0,1.0.0.255,AU", "1.0.1.0,1.0.3.255,CN", "41.32.0.0,41.47.255.255,EG",
+            "224.0.0.0,255.255.255.255,ZZ", "2001:200::,2001:200::ff,CN",
+            "2001:200::100,2001:200:ffff:ffff:ffff:ffff:ffff:ffff,JP"]
+
+    def test_country_of_an_address(self):
+        with tempfile.TemporaryDirectory() as folder:
+            built = geo.Countries(Path(folder) / "list.dat")
+            built.read_csv(self.ROWS, "2026-12")
+            built.save()
+            loaded = geo.Countries(built.path)
+            self.assertTrue(loaded.load())
+        for address, country in {"1.0.0.0": "Australia", "1.0.0.255": "Australia", "1.0.1.0": "China",
+                                 "1.0.4.0": "Unknown country", "41.33.0.1": "Egypt", "2001:200:9::5": "Japan",
+                                 "2002::1": "Unknown country", "230.0.0.1": "Unknown country",
+                                 "not an address": "Unknown country"}.items():
+            with self.subTest(address=address):
+                self.assertEqual(loaded.name(address), country)
+
+    def test_no_list_or_a_damaged_one(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "list.dat"
+            self.assertFalse(geo.Countries(path).load())
+            path.write_bytes(b'{"month": "2026-12", "4": 50, "6": 50}\nshort')
+            self.assertFalse(geo.Countries(path).load())
+
+
+class HistoryTests(unittest.TestCase):
+    @staticmethod
+    def make_scan(devices, ports=(), **details):
+        ports = [{"ip": ip, "port": port, "protocol": "tcp", "service": "x", "version": ""} for ip, port in ports]
+        return {"network_id": "home", "scan_type": "Port Scan", "port_range": "1-1024", "lookup_cves": True, "errors": 0,
+                "devices": [make_device(ip=ip, mac=mac, type="TV") for ip, mac in devices], "ports": ports,
+                "findings": [], **details}
+
+    def kinds(self, old, new):
+        return [change[0] for change in history.compare(old, new)[0]]
+
+    def test_changes_between_two_scans(self):
+        old = self.make_scan([("10.0.0.5", "a"), ("10.0.0.6", "b")], [("10.0.0.5", 80), ("10.0.0.6", 22)])
+        new = self.make_scan([("10.0.0.9", "a"), ("10.0.0.7", "c")], [("10.0.0.9", 80), ("10.0.0.9", 23)])
+        self.assertEqual(self.kinds(old, new), ["New device", "Port opened", "Not found", "New address"])
+        self.assertEqual(self.kinds(old, old), [])
+
+    def test_different_settings_do_not_invent_closed_ports(self):
+        old = self.make_scan([("10.0.0.5", "a")], [("10.0.0.5", 80)])
+        for details in ({"scan_type": "Network Discovery"}, {"port_range": "22"}, {"errors": 1}):
+            changes, note = history.compare(old, self.make_scan([("10.0.0.5", "a")], **details))
+            self.assertEqual(changes, [])
+            self.assertIn("not compared", note)
+
+    def test_saved_scans_are_read_again(self):
+        with tempfile.TemporaryDirectory() as folder:
+            saved = history.History(Path(folder))
+            details = {"network_id": "home", "scan_type": "Port Scan"}
+            for _ in range(history.MOST_SCANS + 2):
+                saved.add(details, [make_device(hostname="جهاز")], [], [])
+            (Path(folder) / "0.json").write_text("damaged")
+            loaded = history.History(Path(folder))
+            loaded.load()
+            self.assertEqual(len(loaded.scans), history.MOST_SCANS)
+            self.assertEqual(loaded.scans[0]["devices"][0]["hostname"], "جهاز")
+            self.assertIs(loaded.before(loaded.scans[0]), loaded.scans[1])
+
+
+class ThemeTests(unittest.TestCase):
+    def test_any_main_colour_can_be_read(self):
+        for colors in PALETTES.values():
+            for color in ("#000000", "#FFFFFF", "#302C66", "#FFFF00", "#0000FF"):
+                chosen = make_readable(color, colors)
+                self.assertGreaterEqual(min(contrast(chosen, colors[back]) for back in ("back", "card", "card2")), 3)
 
 
 class FakeOllama(BaseHTTPRequestHandler):
@@ -264,13 +345,50 @@ class WindowTests(unittest.TestCase):
                           "security": "High Risk"})
         self.app.on_finding(scanner.check_port("10.0.0.5", 23))
         for theme in ("Midnight", "Light", "Indigo"):
-            self.app.change_theme(theme)
+            self.app.change_look(theme=theme, accent="#FACC15" if theme == "Midnight" else "")
             for page in self.app.pages:
                 self.app.show_page(page)
                 self.app.update()
         self.assertEqual(self.app.worst_severity("10.0.0.5"), "High")
         self.assertEqual(self.app.pages["Security"].counts["High"].cget("text"), 1)
-        self.assertEqual(self.app.load_theme_name(), "Indigo")
+        self.assertEqual(self.app.load_settings(), {"theme": "Indigo", "accent": "", "alerts": True})
+
+    def test_scan_choices_stay_when_the_colours_change(self):
+        self.app.pages["Devices"].repeat.set("Every 5 min")
+        self.app.pages["Devices"].scan_type.set("Full Scan")
+        self.app.change_look(theme="Light")
+        self.assertEqual(self.app.pages["Devices"].repeat.get(), "Every 5 min")
+        self.assertEqual(self.app.pages["Devices"].scan_type.get(), "Full Scan")
+
+    def finish_scan(self, *devices):
+        self.app.clear_results()
+        self.app.scan_settings = scanner.ScanSettings("10.0.0.0/24")
+        self.app.scanner.network_id = "home"
+        for device in devices:
+            self.app.on_device(device)
+        self.app.on_done(None)
+        self.app.update()
+
+    def test_alert_and_history_after_a_scan(self):
+        known = make_device(type="TV", confidence="Sure", reason="Test")
+        stranger = {**known, "ip": "10.0.0.8", "mac": "00:50:56:00:00:02", "is_new": True}
+        self.finish_scan(known)
+        self.assertIsNone(self.app.alert)
+        self.finish_scan(known, stranger)
+        self.assertTrue(self.app.alert.winfo_exists())
+        table = self.app.pages["History"].changes_table
+        self.assertEqual([table.item(row)["text"].strip() for row in table.get_children()], ["New device"])
+        self.app.alert.destroy()
+        self.app.save_setting("alerts", False)
+        with mock.patch("netscan.ui.app.NewDeviceAlert") as alert:
+            self.finish_scan(known, stranger)
+        alert.assert_not_called()
+
+    def test_clear_results(self):
+        self.app.on_device(make_device(type="TV", confidence="Sure", reason="Test"))
+        self.app.clear_results()
+        self.assertEqual(self.app.devices, [])
+        self.assertEqual(self.app.pages["Devices"].table.get_children(), ())
 
     def test_bad_ports_stop_the_scan(self):
         page = self.app.pages["Devices"]

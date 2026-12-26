@@ -6,7 +6,7 @@ import urllib.parse
 import urllib.request
 
 OLLAMA_URL = "http://127.0.0.1:11434"
-GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/"
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/"
 INSTRUCTIONS = """You are a network security assistant inside a network scanner program.
 Answer in the language of the question, in short and simple sentences.
 Use only the scan results below for facts about this network. If something is not there, say so.
@@ -81,7 +81,8 @@ def ask(question, scan_text, history=()):
                 "messages": [{"role": "system", "content": system}]
                 + [{"role": role, "content": text} for role, text in messages]})
             return reply["message"]["content"].strip()
-        reply = post(GEMINI_URL + urllib.parse.quote(model) + ":generateContent", {
+        path = model if "/" in model else f"models/{model}"  # Your own tuned model is tunedModels/name
+        reply = post(GEMINI_URL + urllib.parse.quote(path) + ":generateContent", {
             "systemInstruction": {"parts": [{"text": system}]},
             "contents": [{"role": "user" if role == "user" else "model", "parts": [{"text": text}]}
                          for role, text in messages]},

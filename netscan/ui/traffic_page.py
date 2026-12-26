@@ -1,10 +1,12 @@
 """Traffic page: live graph, totals, and use per program."""
 import time
 import tkinter as tk
+from collections import Counter
 
 import customtkinter as ctk
 from PIL import ImageTk
 
+from ..geo import CREDIT
 from ..traffic import format_bytes, list_connections
 from . import drawing
 
@@ -29,8 +31,8 @@ class TrafficPage(ctk.CTkFrame):
         top.grid(row=0, column=0, sticky="ew", pady=(0, 12))
         top.grid_columnconfigure(1, weight=1)
         self.view = ctk.CTkSegmentedButton(
-            top, values=["Graph", "Usage"], command=self.show_view, height=38, corner_radius=10, font=t.font(15, "bold"),
-            fg_color=t["card2"], unselected_color=t["card2"], unselected_hover_color=t["line"],
+            top, values=["Graph", "Usage"], command=self.show_view, height=38, corner_radius=10,
+            font=t.font(15, "bold"), fg_color=t["card2"], unselected_color=t["card2"], unselected_hover_color=t["line"],
             selected_color=t["accent"], selected_hover_color=t["accent"], text_color=t["text"])
         self.view.grid(row=0, column=0)
         self.card_label = t.label(top, size=14, color="muted")
@@ -42,19 +44,20 @@ class TrafficPage(ctk.CTkFrame):
     def build_views(self):
         t = self.theme
         self.graph = tk.Canvas(self, bg=t["back"], highlightthickness=0)
-        self.graph.bind("<Configure>", lambda _: self.draw_graph())
+        self.graph.bind("<Configure>", lambda *_: self.draw_graph())
 
         self.usage = ctk.CTkFrame(self, fg_color="transparent")
         self.usage.grid_rowconfigure(0, weight=1)
-        self.usage.grid_columnconfigure((0, 1, 2), weight=1, uniform="usage")
+        self.usage.grid_columnconfigure((0, 1, 2, 3), weight=1, uniform="usage")
         self.lists = {}
         for column, (table, title) in enumerate((("programs", "Programs"), ("sites", "Sites"),
-                                                 ("protocols", "Traffic type"))):
+                                                 ("protocols", "Traffic type"), ("countries", "Countries"))):
             card = t.card(self.usage)
-            card.grid(row=0, column=column, sticky="nsew", padx=(0 if column == 0 else 6, 0 if column == 2 else 6))
+            card.grid(row=0, column=column, sticky="nsew", padx=(0 if column == 0 else 6, 0 if column == 3 else 6))
             t.label(card, title, 15, "bold").pack(anchor="w", padx=16, pady=(12, 4))
             canvas = tk.Canvas(card, bg=t["card"], highlightthickness=0)
             canvas.pack(fill="both", expand=True, padx=16, pady=(0, 12))
+            canvas.bind("<Configure>", lambda *_: self.draw_usage())
             self.lists[table] = canvas
 
     def build_totals(self):
@@ -178,6 +181,11 @@ class TrafficPage(ctk.CTkFrame):
         t, programs = self.theme, self.app.programs
         for table, canvas in self.lists.items():
             canvas.delete("all")
+            if canvas.winfo_width() < 50:
+                continue  # Not on the screen yet
+            if table == "countries":
+                self.draw_countries(canvas)
+                continue
             rows = programs.top(table, max(1, canvas.winfo_height() // t.px(46)))
             if table == "sites":  # Show device names instead of local addresses
                 rows = [(self.app.name_of(name) or name, down, up) for name, down, up in rows]
@@ -191,8 +199,34 @@ class TrafficPage(ctk.CTkFrame):
 
     def draw_connections(self, canvas):
         """Without Npcap we still know which programs are connected, but not how much they use"""
+        self.draw_counts(canvas, list_connections()[0])
+
+    def draw_countries(self, canvas):
+        t, programs, countries = self.theme, self.app.programs, self.app.countries
+        text = "" if countries.ready else "Download the country list in Settings to see this."
+        if countries.ready and programs.problem:
+            counts = Counter(countries.name(address) for address in list_connections()[1])
+            self.draw_counts(canvas, counts.most_common())
+        elif countries.ready:
+            totals = {}
+            for address, down, up in programs.top("addresses", None):
+                row = totals.setdefault(countries.name(address), [0, 0])
+                row[0] += down
+                row[1] += up
+            rows = sorted(((name, *amounts) for name, amounts in totals.items()), key=lambda row: -row[1] - row[2])
+            if rows:
+                self.draw_bars(canvas, rows[:max(1, (canvas.winfo_height() - t.px(24)) // t.px(46))], 0)
+            else:
+                text = "Waiting for internet traffic..."
+        canvas.create_text(0, t.px(8), text=text, anchor="nw", fill=t["muted"], font=t.canvas_font(14),
+                           width=canvas.winfo_width())
+        if countries.ready:
+            canvas.create_text(0, canvas.winfo_height(), text=CREDIT, anchor="sw", fill=t["muted"],
+                               font=t.canvas_font(12))
+
+    def draw_counts(self, canvas, rows):
         t = self.theme
-        for index, (name, count) in enumerate(list_connections()[:canvas.winfo_height() // t.px(34)]):
+        for index, (name, count) in enumerate(rows[:canvas.winfo_height() // t.px(34) - 1]):
             y = index * t.px(34) + t.px(16)
             canvas.create_text(0, y, text=name, anchor="w", fill=t["text"], font=t.canvas_font(15))
             canvas.create_text(canvas.winfo_width(), y, text=f"{count} connection{'s' if count > 1 else ''}",

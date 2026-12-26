@@ -123,6 +123,7 @@ class ProgramMeter:
         self.programs = defaultdict(lambda: [0, 0])  # name: [down, up]
         self.sites = defaultdict(lambda: [0, 0])
         self.protocols = defaultdict(lambda: [0, 0])
+        self.addresses = defaultdict(lambda: [0, 0])  # Internet addresses, to find their countries
         self.areas = {"Internet": [0, 0], "Local network": [0, 0]}
         self.owners, self.names, self.local = {}, {}, {}
         self.unclaimed = {}  # Traffic of ports whose program is not known yet
@@ -218,6 +219,8 @@ class ProgramMeter:
             for table, key in ((self.programs, program), (self.sites, self.names.get(other, other)),
                                (self.protocols, kind), (self.areas, area)):
                 table[key][way] += size
+            if area == "Internet":
+                self.addresses[other][way] += size
 
     def is_local(self, address):
         if address not in self.local:
@@ -256,16 +259,19 @@ def get_program_name(pid):
 
 
 def list_connections():
-    """Programs with open internet connections right now. Works without Npcap"""
-    programs = defaultdict(set)
+    """Return ([(program, connections)], internet addresses) of right now. Works without Npcap"""
+    programs, addresses = defaultdict(set), set()
     try:
         for connection in psutil.net_connections("inet"):
             if connection.pid and connection.raddr and connection.status == psutil.CONN_ESTABLISHED:
-                if not ipaddress.ip_address(connection.raddr.ip.split("%")[0]).is_loopback:
-                    programs[get_program_name(connection.pid)].add(connection.raddr.ip)
+                address = ipaddress.ip_address(connection.raddr.ip.split("%")[0])
+                if not address.is_loopback:
+                    programs[get_program_name(connection.pid)].add(address)
+                if address.is_global:
+                    addresses.add(str(address))
     except (psutil.Error, OSError):
         pass
-    return sorted(((name, len(addresses)) for name, addresses in programs.items()), key=lambda row: -row[1])
+    return sorted(((name, len(others)) for name, others in programs.items()), key=lambda row: -row[1]), addresses
 
 
 def format_bytes(amount):

@@ -61,6 +61,7 @@ class NetworkScanner:
         self.nmap_processes = set()
         self.devices, self.ports, self.findings = [], [], []
         self.errors = 0
+        self.network_id = ""
 
     def log(self, category, message):
         self.send("log", (category, message))
@@ -82,11 +83,11 @@ class NetworkScanner:
             nmap_scanner = None if settings.scan_type == "Network Discovery" else self.create_nmap()
             self.status(f"Looking for devices on {settings.network}...", 0.05)
             self.discover(settings)
+            self.mark_new_devices(settings.network)
             if self.stopped:
                 return self.finish(settings)
             self.status("Asking devices for their names...", 0.25)
             self.add_names()
-            self.save_known()
             if nmap_scanner and not self.stopped:
                 self.scan_devices(nmap_scanner, settings)
             if settings.scan_type in ("Vulnerability Scan", "Full Scan") and not self.stopped:
@@ -132,7 +133,6 @@ class NetworkScanner:
         if gateway != "0.0.0.0" or own_ip == "0.0.0.0":
             raise ScanError(f"This computer is not connected to {settings.network}. "
                             "The scanner only finds devices on a network you are connected to.")
-        self.known = self.load_known()
         router = get_gateway(own_ip)
         self.add_this_computer(own_ip, network)
 
@@ -176,8 +176,7 @@ class NetworkScanner:
 
     def add_device(self, details):
         device = {"hostname": "Unknown", "vendor": "Unknown", "os": "Unknown", "status": "Up",
-                  "services": [], "announced": "", **details}
-        device["is_new"] = self.is_new(device["mac"])
+                  "services": [], "announced": "", "is_new": False, **details}
         self.devices.append(device)
         self.update_type(device)
         self.log("Discovery", f"Found device: {device['ip']} ({device['mac']})")
@@ -230,18 +229,26 @@ class NetworkScanner:
     # ---------- Devices seen before ----------
 
     def load_known(self):
+        """Return {network: [device addresses]}"""
         try:
-            return json.loads(self.known_path.read_text(encoding="utf-8"))
+            known = json.loads(self.known_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return None  # First scan ever: nothing is "new"
+            return {}
+        return known if isinstance(known, dict) else {}
 
-    def is_new(self, mac):
-        return self.known is not None and mac not in self.known
-
-    def save_known(self):
-        macs = sorted(set(self.known or []) | {device["mac"] for device in self.devices})
+    def mark_new_devices(self, network):
+        """Find devices never seen here. Two homes can use the same numbers, so the router names the network"""
+        router = next((device["mac"] for device in self.devices if device.get("is_gateway")), "")
+        self.network_id = router or network
+        everything = self.load_known()
+        known = everything.get(self.network_id)
+        for device in self.devices:
+            if known is not None and device["mac"] not in known:  # On the first scan nothing is "new"
+                device["is_new"] = True
+                self.send("device", device)
+        everything[self.network_id] = sorted({*(known or []), *(device["mac"] for device in self.devices)})
         self.known_path.parent.mkdir(parents=True, exist_ok=True)
-        self.known_path.write_text(json.dumps(macs), encoding="utf-8")
+        self.known_path.write_text(json.dumps(everything), encoding="utf-8")
 
     # ---------- Ports and services ----------
 

@@ -57,6 +57,8 @@ class DevicesPage(ctk.CTkFrame):
 
         self.help = t.label(card, size=14, color="muted", anchor="w", justify="left")
         self.help.grid(row=3, column=0, columnspan=5, sticky="w", padx=16, pady=(0, 10))
+        self.clear_button = t.button(card, "Clear results", self.app.clear_results, width=130)
+        self.clear_button.grid(row=1, column=5, sticky="e", pady=(2, 6))
         self.cves = ctk.CTkCheckBox(card, text="CVE lookup", font=t.font(14), text_color=t["text"],
                                     fg_color=t["accent"], hover_color=t["accent"], checkmark_color=t["on_accent"],
                                     border_color=t["muted"], checkbox_width=20, checkbox_height=20)
@@ -70,7 +72,7 @@ class DevicesPage(ctk.CTkFrame):
         frame, self.table = t.table(card, {"Type": 150, "IP": 130, "MAC": 160, "Maker": 190, "Answer": 85},
                                     first=("Device", 250))
         frame.pack(fill="both", expand=True, padx=10, pady=10)
-        self.table.bind("<<TreeviewSelect>>", lambda _: self.show_details())
+        self.table.bind("<<TreeviewSelect>>", lambda *_: self.show_details())
         self.empty = t.label(card, "No devices yet. Press Start scan.", 16, color="muted", bg_color=t["card"])
         self.empty.place(relx=0.5, rely=0.5, anchor="center")
 
@@ -99,6 +101,25 @@ class DevicesPage(ctk.CTkFrame):
             self.custom_ports.grid(row=2, column=2, padx=(12, 0), pady=(0, 8))
         else:
             self.custom_ports.grid_forget()
+
+    def get_choices(self):
+        """The chosen settings, so they stay when the colours change"""
+        return ([menu.get() for menu in (self.network, self.scan_type, self.port_choice, self.speed, self.repeat)],
+                self.custom_network.get(), self.custom_ports.get(), self.cves.get())
+
+    def set_choices(self, choices):
+        menus, network, ports, cves = choices
+        for menu, value in zip((self.network, self.scan_type, self.port_choice, self.speed, self.repeat), menus):
+            menu.set(value)
+        self.change_network(menus[0])
+        self.change_ports(menus[2])
+        if network:
+            self.custom_network.insert(0, network)
+        if ports:
+            self.custom_ports.insert(0, ports)
+        if not cves:
+            self.cves.deselect()
+        self.show_help()
 
     def get_speed(self):
         return next(number for number, (name, _) in SPEEDS.items() if name == self.speed.get())
@@ -165,8 +186,8 @@ class DevicesPage(ctk.CTkFrame):
             return
         lines = [(display_name(device), "title"),
                  (f"{device['type']}  ({device['confidence'].lower()})", None), (device["reason"], "muted"), ("", None)]
-        for title, key in (("Name it announces", "announced"), ("Network name", "hostname"), ("IP", "ip"), ("MAC", "mac"), ("Maker", "vendor"),
-                           ("System", "os"), ("Answer time", "response_time")):
+        for title, key in (("Name it announces", "announced"), ("Network name", "hostname"), ("IP", "ip"),
+                           ("MAC", "mac"), ("Maker", "vendor"), ("System", "os"), ("Answer time", "response_time")):
             if device.get(key):
                 lines += [(title, "muted"), (str(device[key]), None)]
         ports = [port for port in self.app.ports if port["ip"] == device["ip"]]

@@ -2,6 +2,7 @@
 import json
 import platform
 import queue
+import re
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -9,20 +10,26 @@ from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
+from ..geo import Countries
+from ..history import History
 from ..identify import display_name
 from ..report import write_report
 from ..risks import SEVERITIES
 from ..scanner import NetworkScanner
 from ..traffic import ProgramMeter, TotalMeter
 from . import drawing
+from .alert import NewDeviceAlert
 from .devices_page import REPEAT, DevicesPage
+from .history_page import HistoryPage
 from .other_pages import AssistantPage, LogsPage, MapPage, SecurityPage
+from .settings_page import SettingsPage
 from .theme import PALETTES, Theme
 from .traffic_page import TrafficPage
 
 PAGES = {"Traffic": TrafficPage, "Devices": DevicesPage, "Security": SecurityPage, "Map": MapPage,
-         "Assistant": AssistantPage, "Logs": LogsPage}
+         "History": HistoryPage, "Assistant": AssistantPage, "Logs": LogsPage, "Settings": SettingsPage}
 SETTINGS = Path.home() / ".network-scanner" / "settings.json"
+DEFAULTS = {"theme": "Indigo", "accent": "", "alerts": True}
 
 
 class NetworkScannerApp(ctk.CTk):
@@ -30,20 +37,27 @@ class NetworkScannerApp(ctk.CTk):
         super().__init__()
         self.title("AI Network Scanner Pro")
         self.settings_path = settings_path
+        self.settings = self.load_settings()
+        self.history = History(settings_path.parent / "history")
+        self.history.load()
+        self.countries = Countries(settings_path.parent / "countries.dat")
+        self.countries.load()
         self.devices, self.ports, self.findings = [], [], []
         self.logs, self.chat = [], []
         self.events = queue.Queue()  # Other threads put results here; only this window draws
-        self.scanner = NetworkScanner(self.send)
-        self.scan_thread = None
+        self.scanner = NetworkScanner(self.send, settings_path.parent / "devices.json")
+        self.scan_thread, self.scan_settings, self.alert = None, None, None
         self.next_scan = None
         self.meter, self.programs = TotalMeter(), ProgramMeter()
         self.meter.sample()
         self.programs.start()
 
         width, height = self.get_screen_size()
-        self.geometry(f"{min(1380, width - 20)}x{min(900, height - 90)}")
-        self.minsize(1000, 620)
-        self.build(self.load_theme_name())
+        wide, tall = min(1380, width - 20), min(900, height - 90)
+        scale = ctk.ScalingTracker.get_window_scaling(self)
+        self.geometry(f"{wide}x{tall}+{int((width - wide) / 2 * scale)}+{int((height - tall - 80) / 2 * scale)}")
+        self.minsize(min(1180, width - 20), 620)
+        self.build()
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.read_events()
         self.tick()
@@ -60,12 +74,12 @@ class NetworkScannerApp(ctk.CTk):
 
     # ---------- Window ----------
 
-    def build(self, theme_name):
-        """Draw the whole window in one theme"""
+    def build(self):
+        """Draw the whole window in the chosen colours"""
         page = getattr(self, "current", "Traffic")
         for child in self.winfo_children():
             child.destroy()
-        self.theme = t = Theme(self, theme_name)
+        self.theme = t = Theme(self, self.settings["theme"], self.settings["accent"])
         self.configure(fg_color=t["back"])
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(1, weight=1)
@@ -75,7 +89,7 @@ class NetworkScannerApp(ctk.CTk):
         bar.grid_columnconfigure(1, weight=1)
         t.label(bar, "Network Scanner", 20, "bold").grid(row=0, column=0, padx=(22, 10), pady=16)
         tabs = ctk.CTkFrame(bar, fg_color="transparent")
-        tabs.grid(row=0, column=1)
+        tabs.grid(row=0, column=1, padx=(0, 14))
         self.tabs = {}
         for name in PAGES:
             images = [ctk.CTkImage(drawing.icon(name, 96, t[color]), size=(24, 24)) for color in ("muted", "accent")]
@@ -84,9 +98,6 @@ class NetworkScannerApp(ctk.CTk):
                                    width=60, corner_radius=12, font=t.font(15, "bold"))
             button.pack(side="left", padx=3)
             self.tabs[name] = (button, images)
-        themes = t.menu(bar, list(PALETTES), self.change_theme, width=120)
-        themes.set(theme_name)
-        themes.grid(row=0, column=2, padx=(10, 18))
 
         body = ctk.CTkFrame(self, fg_color="transparent")
         body.grid(row=1, column=0, sticky="nsew", padx=18, pady=(16, 10))
@@ -117,23 +128,39 @@ class NetworkScannerApp(ctk.CTk):
         if hasattr(self.pages[name], "refresh"):
             self.pages[name].refresh()
 
-    def change_theme(self, name):
+    def change_look(self, **choices):
+        """Draw the window again with another theme or accent colour"""
         if self.is_scanning():
             messagebox.showinfo("Scan running", "Change the colours after the scan ends.")
             return
-        self.build(name)
+        self.settings.update(choices)
+        scan_choices = self.pages["Devices"].get_choices()
+        self.build()
+        self.pages["Devices"].set_choices(scan_choices)
+        self.save_settings()
+
+    def save_setting(self, name, value):
+        self.settings[name] = value
+        self.save_settings()
+
+    def save_settings(self):
         try:
             self.settings_path.parent.mkdir(parents=True, exist_ok=True)
-            self.settings_path.write_text(json.dumps({"theme": name}), encoding="utf-8")
+            self.settings_path.write_text(json.dumps(self.settings), encoding="utf-8")
         except OSError as error:
-            self.log("Error", f"The colours were not saved: {error}")
+            self.log("Error", f"The settings were not saved: {error}")
 
-    def load_theme_name(self):
+    def load_settings(self):
         try:
-            name = json.loads(self.settings_path.read_text(encoding="utf-8"))["theme"]
-        except (OSError, ValueError, KeyError, TypeError):
-            name = None
-        return name if name in PALETTES else "Indigo"
+            saved = json.loads(self.settings_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            saved = {}
+        settings = {**DEFAULTS, **(saved if isinstance(saved, dict) else {})}
+        if settings["theme"] not in PALETTES:
+            settings["theme"] = DEFAULTS["theme"]
+        if not re.fullmatch("#[0-9A-Fa-f]{6}", str(settings["accent"])):
+            settings["accent"] = ""
+        return settings
 
     def close(self):
         self.scanner.stop()
@@ -168,11 +195,20 @@ class NetworkScannerApp(ctk.CTk):
             self.next_scan = None
             messagebox.showerror("Check the settings", str(error))
             return
-        self.devices, self.ports, self.findings = [], [], []
-        page.clear()
+        self.clear_results()
+        self.scan_settings = settings
         page.show_running(True)
         self.scan_thread = threading.Thread(target=self.scanner.run, args=(settings,), daemon=True)
         self.scan_thread.start()
+
+    def clear_results(self):
+        if self.is_scanning():
+            return
+        self.devices, self.ports, self.findings = [], [], []
+        self.pages["Devices"].clear()
+        self.pages["Security"].refresh()
+        self.pages["Map"].refresh()
+        self.on_status(("Ready", 0))
 
     def plan_next_scan(self):
         """Used by the Repeat menu, and after each scan"""
@@ -222,12 +258,33 @@ class NetworkScannerApp(ctk.CTk):
         self.pages["Devices"].show_running(False)
         self.pages["Security"].refresh()
         self.pages["Map"].refresh()
-        new = [self.name_of(device["ip"]) for device in self.devices if device["is_new"]]
+        self.save_scan()
+        new = [device for device in self.devices if device["is_new"]]
         if new:
-            self.log("New device", ", ".join(new))
-            self.status.configure(text=f"New on your network: {', '.join(new[:4])}")
+            names = [display_name(device) for device in new]
+            self.log("New device", ", ".join(names))
+            if self.settings["alerts"]:
+                if self.alert:
+                    self.alert.destroy()
+                self.alert = NewDeviceAlert(self, new, names)
         if self.next_scan:
             self.plan_next_scan()
+
+    def save_scan(self):
+        """Keep a finished scan, so the next one can be compared with it"""
+        settings, scanner = self.scan_settings, self.scanner
+        if scanner.stopped or not self.devices:
+            return
+        details = {"network": settings.network, "network_id": scanner.network_id, "scan_type": settings.scan_type,
+                   "port_range": settings.ports, "lookup_cves": settings.lookup_cves, "errors": scanner.errors}
+        try:
+            self.history.add(details, self.devices, self.ports, self.findings)
+        except OSError as error:
+            self.log("Error", f"The scan was not saved: {error}")
+        self.pages["History"].refresh()
+
+    def on_countries(self, problem):
+        self.pages["Settings"].show_countries(problem)
 
     def on_provider(self, data):
         self.pages["Assistant"].show_provider(*data)

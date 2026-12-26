@@ -24,13 +24,41 @@ PALETTES = {
     },
 }
 
+ACCENTS = ["#5E97FF", "#22D3EE", "#34D399", "#FACC15", "#FB923C", "#FB5B70", "#F472B6", "#A78BFA"]
+
+
+def contrast(first, second):
+    """How easy it is to read one colour on another, from 1 to 21"""
+    values = []
+    for color in (first, second):
+        parts = [int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+        red, green, blue = [p / 12.92 if p <= 0.03928 else ((p + 0.055) / 1.055) ** 2.4 for p in parts]
+        values.append(0.2126 * red + 0.7152 * green + 0.0722 * blue)
+    return (max(values) + 0.05) / (min(values) + 0.05)
+
+
+def make_readable(color, colors):
+    """Move a colour toward the text colour until it can be read on every background of the style"""
+    for step in range(21):
+        share = step / 20
+        mixed = "#"
+        for i in (1, 3, 5):
+            own, text = int(color[i:i + 2], 16), int(colors["text"][i:i + 2], 16)
+            mixed += f"{round(own * (1 - share) + text * share):02X}"
+        if min(contrast(mixed, colors[back]) for back in ("back", "card", "card2")) >= 3:
+            break
+    return mixed
+
 
 class Theme:
     """The chosen colours, plus helpers that respect the display scaling"""
 
-    def __init__(self, window, name):
+    def __init__(self, window, name, accent=""):
         self.name = name
-        self.colors = PALETTES[name]
+        self.colors = dict(PALETTES[name])
+        if accent:
+            self.colors["accent"] = self.colors["down"] = accent = make_readable(accent, self.colors)
+            self.colors["on_accent"] = max("#FFFFFF", "#0B1020", key=lambda color: contrast(color, accent))
         self.scale = ctk.ScalingTracker.get_widget_scaling(window)
         self.family = ctk.ThemeManager.theme["CTkFont"]["family"]
         ctk.set_appearance_mode("Dark" if self.colors["dark"] else "Light")

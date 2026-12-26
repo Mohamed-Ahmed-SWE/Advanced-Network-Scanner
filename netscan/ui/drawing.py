@@ -63,6 +63,8 @@ ICONS = {
                       p.line((13.2, 7.4), (17.8, 15.6))),
     "Assistant": lambda p: (p.box(3, 4, 21, 16.5, 3), p.line((8, 16.5), (8, 20.5), (12.5, 16.5)), p.dot(8.5, 10.2),
                             p.dot(12, 10.2), p.dot(15.5, 10.2)),
+    "History": lambda p: (p.ring(12, 12, 9), p.line((12, 6.5), (12, 12), (16, 14))),
+    "Settings": lambda p: [(p.line((3, y), (21, y)), p.dot(x, y, 2.8)) for x, y in ((15, 5.5), (8, 12), (16, 18.5))],
     "Logs": lambda p: [p.line((4, y), (20 if y != 18 else 14, y)) for y in (6, 12, 18)],
 }
 
