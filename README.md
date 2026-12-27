@@ -8,7 +8,11 @@ A desktop program that shows what is on your network and what your computer is d
 
 ## Demo video
 
-<!-- PUT THE VIDEO LINK HERE -->
+
+
+https://github.com/user-attachments/assets/618cafa8-1697-4128-ac8b-aa72e234993e
+
+
 
 [Watch the demo](docs/demo.mp4) (computer voice and captions). Every device in the video and the pictures is fake.
 
