@@ -1,0 +1,9 @@
+.env
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# Exported scan results can contain private network details
+*.json
+scan-*.txt
